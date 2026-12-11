@@ -106,4 +106,337 @@
     <div class="pulse-box">
       <span class="big-icon">💳✨</span>
       <div style="font-size: 1.5rem; font-weight: bold; color: #ff4d94;">請感應學生 IC 卡</div>
-      <div style="color: #888; margin-top: 8px;">（借書
+      <div style="color: #888; margin-top: 8px;">（借書、還書都可以直接刷卡喔）</div>
+    </div>
+
+    <div id="standbyMsg" class="toast error hidden"></div>
+
+    <div class="manual-row">
+      <input id="manualCardInput" type="text" placeholder="或手動輸入卡號測試" />
+      <button id="loginBtn" class="btn btn-pink" type="button">進入</button>
+    </div>
+    <div id="sysStatus">🔴 程式未啟動（請確認使用 Chrome 開啟網址）</div>
+  </div>
+
+  <!-- 學生借閱狀態與掃描畫面 -->
+  <div id="scanScreen" class="card hidden">
+    <div class="student-header">
+      <div>
+        <div class="student-name" id="displayStudentName">嗨！同學</div>
+        <div style="color:#666; font-size:0.95rem;" id="displayClass">班級</div>
+      </div>
+      <div class="points-badge">⭐ 閱讀點數：<span id="displayPoints">0</span></div>
+    </div>
+
+    <!-- 最上方直接顯示未歸還書單 -->
+    <div class="book-list">
+      <div class="book-list-header">
+        <h3>📖 目前還沒還的書：</h3>
+        <span class="count-badge" id="borrowedCount">共 0 本</span>
+      </div>
+      <div id="borrowedList">目前沒有未歸還的書喔！</div>
+    </div>
+
+    <div id="scanMsg" class="toast hidden"></div>
+
+    <!-- 步驟 1：尚未開啟鏡頭時的大按鈕 -->
+    <div id="beforeScanArea">
+      <button class="btn btn-blue btn-big" type="button" onclick="openCameraArea()">📷 開始掃描（借書 / 還書）</button>
+      <button class="btn btn-gray" type="button" onclick="logout()">✅ 看完了（回主畫面）</button>
+    </div>
+
+    <!-- 步驟 2：點按鈕後才顯示鏡頭 -->
+    <div id="cameraArea" class="hidden">
+      <div style="font-size: 1.15rem; font-weight: bold; color: #2d9cdb; margin-bottom: 6px;">
+        📷 請把書背面的「ISBN 條碼」對準鏡頭
+      </div>
+
+      <div id="reader"></div>
+
+      <div>
+        <button class="btn btn-blue" type="button" onclick="switchCamera()">🔄 切換前/後鏡頭</button>
+        <button class="btn btn-pink" type="button" onclick="logout()">✅ 完成借還（回主畫面）</button>
+      </div>
+
+      <div class="manual-row">
+        <input id="manualIsbnInput" type="text" placeholder="條碼刷不到？手動輸入ISBN" />
+        <button class="btn btn-gray" type="button" onclick="manualBookScan()">送出</button>
+      </div>
+    </div>
+
+    <div class="timer-bar">⏱️ <span id="countdown">30</span> 秒後自動回到主畫面</div>
+  </div>
+
+  <script>
+    const API_URL = "https://script.google.com/macros/s/AKfycbxQwQaESGjYloh4mJUL1Pe0p9N4fPDybnzmC0WHSrTDMAMIScqVyNOTtdElPilHPsBy_w/exec";
+
+    let currentStudent = null;
+    let html5QrCode = null;
+    let facingMode = "environment";
+    let isProcessingScan = false;
+    let countdownTimer = null;
+    let secondsLeft = 30;
+
+    document.getElementById("sysStatus").textContent = "🟢 系統已就緒，可隨時刷卡";
+    document.getElementById("loginBtn").addEventListener("click", manualLogin);
+
+    window.onerror = function(msg) {
+      const el = document.getElementById("standbyMsg");
+      if (el) {
+        el.className = "toast error";
+        el.textContent = "⚠️ 程式錯誤：" + msg;
+        el.classList.remove("hidden");
+      }
+    };
+
+    async function callApi(params) {
+      const query = new URLSearchParams(params).toString();
+      const res = await fetch(`${API_URL}?${query}`);
+      return await res.json();
+    }
+
+    function playSound(type) {
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        const ctx = new AudioCtx();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.connect(gain); gain.connect(ctx.destination);
+        const now = ctx.currentTime;
+
+        if (type === 'card') {
+          osc.frequency.setValueAtTime(880, now);
+          osc.frequency.setValueAtTime(1174, now + 0.1);
+          gain.gain.setValueAtTime(0.2, now);
+          gain.gain.exponentialRampToValueAtTime(0.01, now + 0.25);
+          osc.start(now); osc.stop(now + 0.25);
+        } else if (type === 'success') {
+          osc.frequency.setValueAtTime(523, now);
+          osc.frequency.setValueAtTime(659, now + 0.08);
+          osc.frequency.setValueAtTime(784, now + 0.16);
+          gain.gain.setValueAtTime(0.2, now);
+          gain.gain.exponentialRampToValueAtTime(0.01, now + 0.35);
+          osc.start(now); osc.stop(now + 0.35);
+        } else {
+          osc.type = 'triangle';
+          osc.frequency.setValueAtTime(220, now);
+          gain.gain.setValueAtTime(0.2, now);
+          gain.gain.exponentialRampToValueAtTime(0.01, now + 0.25);
+          osc.start(now); osc.stop(now + 0.25);
+        }
+      } catch (e) {}
+    }
+
+    document.getElementById("manualCardInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        manualLogin();
+      }
+    });
+
+    let cardBuffer = "";
+    let lastKeyTime = 0;
+    window.addEventListener("keydown", (e) => {
+      if (document.activeElement && document.activeElement.tagName === "INPUT") return;
+      const now = Date.now();
+      if (now - lastKeyTime > 150) cardBuffer = "";
+      lastKeyTime = now;
+
+      if (e.key === "Enter") {
+        if (cardBuffer.length >= 4) {
+          const scannedId = cardBuffer;
+          cardBuffer = "";
+          handleCardLogin(scannedId);
+        }
+      } else if (e.key.length === 1) {
+        cardBuffer += e.key;
+      }
+    });
+
+    function manualLogin() {
+      const input = document.getElementById("manualCardInput");
+      const val = input.value.trim();
+      if (!val) {
+        const standbyMsg = document.getElementById("standbyMsg");
+        standbyMsg.className = "toast error";
+        standbyMsg.textContent = "⚠️ 請先刷卡或輸入卡號喔！";
+        standbyMsg.classList.remove("hidden");
+        return;
+      }
+      input.value = "";
+      handleCardLogin(val);
+    }
+
+    async function handleCardLogin(cardId) {
+      const standbyMsg = document.getElementById("standbyMsg");
+      standbyMsg.className = "toast borrow";
+      standbyMsg.textContent = "🔍 讀取卡片中 (" + cardId + ")，請稍候...";
+      standbyMsg.classList.remove("hidden");
+      playSound('card');
+
+      try {
+        const data = await callApi({ action: "getStudent", cardId: cardId });
+        if (data.status === "ok") {
+          standbyMsg.classList.add("hidden");
+          currentStudent = data.student;
+          openStudentStatusScreen(data.student, data.borrowed);
+        } else {
+          playSound('error');
+          standbyMsg.className = "toast error";
+          standbyMsg.textContent = "⚠️ " + (data.message || "查無此卡");
+        }
+      } catch (err) {
+        playSound('error');
+        standbyMsg.className = "toast error";
+        standbyMsg.textContent = "⚠️ 連線失敗：" + err.message;
+      }
+    }
+
+    function openStudentStatusScreen(student, borrowed) {
+      document.getElementById("standbyScreen").classList.add("hidden");
+      document.getElementById("scanScreen").classList.remove("hidden");
+      document.getElementById("scanMsg").classList.add("hidden");
+      document.getElementById("beforeScanArea").classList.remove("hidden");
+      document.getElementById("cameraArea").classList.add("hidden");
+
+      document.getElementById("displayStudentName").textContent = "👋 嗨！" + student.name;
+      document.getElementById("displayClass").textContent = student.className || "";
+      document.getElementById("displayPoints").textContent = student.points;
+      renderBorrowedList(borrowed);
+      resetTimer(30);
+    }
+
+    function openCameraArea() {
+      document.getElementById("beforeScanArea").classList.add("hidden");
+      document.getElementById("cameraArea").classList.remove("hidden");
+      resetTimer(30);
+      startCamera();
+    }
+
+    function renderBorrowedList(list) {
+      const el = document.getElementById("borrowedList");
+      const countEl = document.getElementById("borrowedCount");
+      const count = list ? list.length : 0;
+      countEl.textContent = `共 ${count} 本`;
+
+      if (count === 0) {
+        el.innerHTML = "<div style='color:#888; padding:8px 0;'>🎉 太棒了！目前沒有未歸還的書，快去挑一本吧！</div>";
+        return;
+      }
+      el.innerHTML = list.map(b =>
+        `<div class="book-item"><span>📘 ${b.title}</span><span style="color:#888; font-size:0.95rem;">${b.date} 借</span></div>`
+      ).join("");
+    }
+
+    async function startCamera() {
+      if (typeof Html5Qrcode === "undefined") {
+        showScanMsg("error", "📷 掃碼套件載入中，請稍候 2 秒再按切換鏡頭！");
+        return;
+      }
+      if (html5QrCode) {
+        try { await html5QrCode.stop(); } catch (e) {}
+      }
+      html5QrCode = new Html5Qrcode("reader");
+      const config = {
+        fps: 10,
+        qrbox: { width: 280, height: 140 },
+        formatsToSupport: [
+          Html5QrcodeSupportedFormats.EAN_13,
+          Html5QrcodeSupportedFormats.EAN_8,
+          Html5QrcodeSupportedFormats.CODE_128,
+          Html5QrcodeSupportedFormats.QR_CODE
+        ]
+      };
+      html5QrCode.start(
+        { facingMode: facingMode },
+        config,
+        (decodedText) => onBarcodeDetected(decodedText),
+        () => {}
+      ).catch(err => {
+        showScanMsg("error", "📷 無法開啟鏡頭，請確認已允許瀏覽器使用相機權限！");
+      });
+    }
+
+    function switchCamera() {
+      facingMode = facingMode === "environment" ? "user" : "environment";
+      resetTimer(30);
+      startCamera();
+    }
+
+    async function onBarcodeDetected(isbn) {
+      if (isProcessingScan || !currentStudent) return;
+      isProcessingScan = true;
+      clearInterval(countdownTimer);
+      showScanMsg("borrow", "⏳ 處理中：" + isbn + " ...");
+
+      try {
+        const data = await callApi({ action: "scanBook", cardId: currentStudent.cardId, isbn: isbn });
+        if (data.status === "ok") {
+          playSound('success');
+          document.getElementById("displayPoints").textContent = data.points;
+          const prefix = data.mode === "return" ? "🎉 還書成功！" : "✅ 借書成功！";
+          showScanMsg(data.mode, `${prefix}《${data.title}》— ${data.note}`);
+
+          await refreshBorrowed();
+          resetTimer(15);
+        } else {
+          playSound('error');
+          showScanMsg("error", "⚠️ " + data.message);
+          resetTimer(15);
+        }
+      } catch (err) {
+        playSound('error');
+        showScanMsg("error", "⚠️ 寫入失敗：" + err.message);
+        resetTimer(15);
+      }
+
+      setTimeout(() => { isProcessingScan = false; }, 3000);
+    }
+
+    async function refreshBorrowed() {
+      if (!currentStudent) return;
+      try {
+        const data = await callApi({ action: "getStudent", cardId: currentStudent.cardId });
+        if (data.status === "ok") renderBorrowedList(data.borrowed);
+      } catch (e) {}
+    }
+
+    function manualBookScan() {
+      const val = document.getElementById("manualIsbnInput").value.trim();
+      if (val) {
+        document.getElementById("manualIsbnInput").value = "";
+        onBarcodeDetected(val);
+      }
+    }
+
+    function showScanMsg(type, text) {
+      const el = document.getElementById("scanMsg");
+      el.className = "toast " + type;
+      el.textContent = text;
+      el.classList.remove("hidden");
+    }
+
+    function resetTimer(seconds = 30) {
+      clearInterval(countdownTimer);
+      secondsLeft = seconds;
+      document.getElementById("countdown").textContent = secondsLeft;
+      countdownTimer = setInterval(() => {
+        secondsLeft--;
+        document.getElementById("countdown").textContent = secondsLeft;
+        if (secondsLeft <= 0) logout();
+      }, 1000);
+    }
+
+    async function logout() {
+      clearInterval(countdownTimer);
+      currentStudent = null;
+      if (html5QrCode) {
+        try { await html5QrCode.stop(); } catch (e) {}
+      }
+      document.getElementById("scanScreen").classList.add("hidden");
+      document.getElementById("standbyScreen").classList.remove("hidden");
+    }
+  </script>
+</body>
+</html>
